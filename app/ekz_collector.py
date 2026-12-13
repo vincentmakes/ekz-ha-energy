@@ -1,27 +1,32 @@
 """
-EKZ Energy Data Collector for Home Assistant — v5.0
+EKZ Energy Data Collector for Home Assistant — v5.2
 
 Modes:
-  - daemon:   Run continuously, fetch daily 15-min data + refresh monthly history
-  - oneshot:  Fetch once and exit
-  - backfill: Fetch monthly daily data from BACKFILL_FROM to yesterday, then exit
+  - daemon:     Run continuously, fetch daily 15-min data + refresh monthly history
+  - oneshot:    Fetch once and exit
+  - backfill:   Fetch monthly daily data from BACKFILL_FROM to yesterday, then exit
+  - login-test: Log in to myEKZ (incl. 2FA), report the result, and exit
 """
 
+import base64
+import binascii
 import calendar
 import json
 import logging
 import os
 import pathlib
+import re
 import signal
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import paho.mqtt.client as mqtt
+import pyotp
 import requests
 from bs4 import BeautifulSoup
 
@@ -32,11 +37,51 @@ LOCAL_TZ = ZoneInfo("Europe/Zurich")
 # Configuration
 # ---------------------------------------------------------------------------
 
+def normalize_totp_secret(raw: str) -> str:
+    """Clean up and validate the EKZ_TOTP_SECRET setting.
+
+    Accepts the base32 secret myEKZ reveals behind "can't scan QR code"
+    (spaces or dashes between the groups are fine) or a full otpauth:// URI.
+    Returns "" when unset. Error messages never contain the secret itself.
+    """
+    value = (raw or "").strip().strip("\"'").strip()
+    if not value:
+        return ""
+
+    if value.lower().startswith("otpauth://"):
+        try:
+            parsed = pyotp.parse_uri(value)
+        except Exception:
+            raise ValueError("EKZ_TOTP_SECRET is not a valid otpauth:// URI") from None
+        if not isinstance(parsed, pyotp.TOTP):
+            raise ValueError("EKZ_TOTP_SECRET must be a time-based (totp) otpauth:// URI")
+        return value
+
+    secret = re.sub(r"[\s\-_]", "", value).upper().rstrip("=")
+    if not re.fullmatch(r"[A-Z2-7]+", secret):
+        raise ValueError("EKZ_TOTP_SECRET is not valid base32 — expected only letters A-Z and digits 2-7")
+    try:
+        base64.b32decode(secret + "=" * (-len(secret) % 8))
+    except binascii.Error:
+        raise ValueError("EKZ_TOTP_SECRET is not valid base32 — it looks incomplete, copy it again") from None
+    return secret
+
+
+def make_totp(setting: str) -> pyotp.TOTP | None:
+    """Build the code generator from a normalized EKZ_TOTP_SECRET (None if unset)."""
+    if not setting:
+        return None
+    if setting.lower().startswith("otpauth://"):
+        return pyotp.parse_uri(setting)
+    return pyotp.TOTP(setting)
+
+
 @dataclass(frozen=True)
 class Config:
     ekz_username: str
     ekz_password: str
     mqtt_host: str
+    ekz_totp_secret: str = field(default="", repr=False)
     ekz_installation_id: str = ""
     mqtt_port: int = 1883
     mqtt_username: str = ""
@@ -66,6 +111,7 @@ class Config:
 
         return cls(
             ekz_username=username, ekz_password=password, mqtt_host=mqtt_host,
+            ekz_totp_secret=normalize_totp_secret(os.environ.get("EKZ_TOTP_SECRET", "")),
             ekz_installation_id=os.environ.get("EKZ_INSTALLATION_ID", ""),
             mqtt_port=int(os.environ.get("MQTT_PORT", "1883")),
             mqtt_username=os.environ.get("MQTT_USERNAME", ""),
@@ -205,12 +251,50 @@ class HistoryCache:
 # myEKZ API client
 # ---------------------------------------------------------------------------
 
-EKZ_LOGIN_URL = "https://my.ekz.ch/login"
-EKZ_API_BASE = "https://my.ekz.ch/api/portal-services/consumption-view/v1"
+EKZ_PORTAL_URL = "https://my.ekz.ch"
+EKZ_LOGIN_URL = f"{EKZ_PORTAL_URL}/login"
+EKZ_API_BASE = f"{EKZ_PORTAL_URL}/api/portal-services/consumption-view/v1"
+
+# Pages Keycloak may show between the password form and the portal.
+MAX_LOGIN_STEPS = 6
+MAX_OTP_ATTEMPTS = 2
+
+# myEKZ accepts each TOTP code only once, so remember the time-step of the last
+# code we used and never send a second code from the same step.
+_last_totp_step = -1
 
 
-def ekz_login(session: requests.Session, username: str, password: str) -> bool:
+def next_totp_code(totp: pyotp.TOTP) -> str:
+    """Return a TOTP code that has not been used yet, waiting for the next window if needed."""
+    global _last_totp_step
+    now = time.time()
+    step = int(now // totp.interval)
+    if step <= _last_totp_step:
+        wait = (_last_totp_step + 1) * totp.interval - now + 1
+        logger.info("Waiting %.0fs for the next 2FA code window...", wait)
+        time.sleep(wait)
+        now = time.time()
+        step = int(now // totp.interval)
+    _last_totp_step = step
+    return totp.at(int(now))
+
+
+def _form_action(form: Any, page_url: str) -> str:
+    """Absolute URL a form posts to, or "" if the form has no action."""
+    action = form.get("action", "") if form is not None else ""
+    return urljoin(page_url, action) if action else ""
+
+
+def _login_feedback(soup: BeautifulSoup) -> str:
+    """Error text Keycloak shows on a login page, if any."""
+    el = (soup.find(class_="alert-error") or soup.find(class_="kc-feedback-text")
+          or soup.find(id=re.compile(r"^input-error")))
+    return el.get_text(" ", strip=True) if el else ""
+
+
+def ekz_login(session: requests.Session, username: str, password: str, totp: pyotp.TOTP | None = None) -> bool:
     logger.info("Logging in to myEKZ...")
+    portal_host = urlparse(EKZ_PORTAL_URL).netloc
     resp = session.get(EKZ_LOGIN_URL, timeout=30, allow_redirects=True)
     if resp.status_code != 200:
         logger.error("Failed to load login page: %d", resp.status_code)
@@ -222,22 +306,76 @@ def ekz_login(session: requests.Session, username: str, password: str) -> bool:
         logger.error("Could not find login form")
         return False
 
-    action_url = form.get("action", "")
+    action_url = _form_action(form, resp.url)
     if not action_url:
         return False
-    if action_url.startswith("/"):
-        parsed = urlparse(resp.url)
-        action_url = f"{parsed.scheme}://{parsed.netloc}{action_url}"
 
     resp = session.post(action_url, data={"username": username, "password": password}, timeout=30, allow_redirects=True)
-    if "my.ekz.ch" in resp.url and resp.status_code == 200:
-        logger.info("Login successful")
-        return True
 
-    if "login.ekz.ch" in resp.url:
-        error_soup = BeautifulSoup(resp.text, "html.parser")
-        el = error_soup.find(class_="alert-error") or error_soup.find(class_="kc-feedback-text")
-        logger.error("Login failed: %s", el.get_text(strip=True) if el else "unknown")
+    # Keycloak may now show further pages (2FA code, "add your mobile number")
+    # before it sends us back to the portal. Work through them one at a time.
+    otp_attempts = 0
+    for _ in range(MAX_LOGIN_STEPS):
+        if urlparse(resp.url).netloc == portal_host:
+            if resp.status_code == 200:
+                logger.info("Login successful%s", " (2FA code accepted)" if otp_attempts else "")
+                return True
+            logger.error("Login failed: myEKZ portal answered HTTP %d after login", resp.status_code)
+            return False
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        if "ensu_mobile_number_config" in resp.url:
+            action_url = _form_action(soup.find("form"), resp.url)
+            if "ensu_mobile_number_config" not in action_url:
+                logger.error("Login failed: could not skip the myEKZ mobile-number prompt")
+                return False
+            logger.info("Skipping the myEKZ mobile-number prompt")
+            resp = session.post(action_url, data={"mobile_number": "", "cancel": "Später einrichten"},
+                                timeout=30, allow_redirects=True)
+            continue
+
+        otp_form = soup.find("form", id="kc-otp-login-form")
+        if otp_form is not None:
+            if totp is None:
+                logger.error("Login failed: 2FA is enabled on this myEKZ account — set EKZ_TOTP_SECRET (see README)")
+                return False
+            if otp_attempts >= MAX_OTP_ATTEMPTS:
+                logger.error(
+                    "Login failed: myEKZ rejected the 2FA code %d times (%s). Check that EKZ_TOTP_SECRET is the "
+                    "secret of the authenticator currently registered on myEKZ, and that the host clock is "
+                    "correct (container time is %s UTC).",
+                    otp_attempts, _login_feedback(soup) or "no reason given",
+                    datetime.fromtimestamp(time.time(), ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S"),
+                )
+                return False
+            action_url = _form_action(otp_form, resp.url)
+            if not action_url:
+                logger.error("Login failed: 2FA form has no target")
+                return False
+            if otp_attempts:
+                logger.warning("myEKZ rejected the 2FA code (%s) — retrying once with the next code",
+                               _login_feedback(soup) or "no reason given")
+            elif len(otp_form.find_all("input", attrs={"name": "selectedCredentialId"})) > 1:
+                logger.warning("Several authenticators are registered on myEKZ — the code is checked against "
+                               "the default one, which must be the one EKZ_TOTP_SECRET belongs to")
+            code = next_totp_code(totp)
+            otp_attempts += 1
+            resp = session.post(action_url, data={"otp": code}, timeout=30, allow_redirects=True)
+            continue
+
+        if soup.find("form", id="kc-sms-code-login-form") is not None:
+            logger.error("Login failed: myEKZ asks for an SMS code, which cannot be automated — switch the "
+                         "account's second factor to an authenticator app and set EKZ_TOTP_SECRET")
+            return False
+
+        form_ids = [f.get("id") or "(no id)" for f in soup.find_all("form")]
+        logger.error("Login failed: %s (HTTP %d at %s%s, forms: %s)",
+                     _login_feedback(soup) or "unknown", resp.status_code,
+                     urlparse(resp.url).netloc, urlparse(resp.url).path, ", ".join(form_ids) or "none")
+        return False
+
+    logger.error("Login failed: still not logged in after %d steps", MAX_LOGIN_STEPS)
     return False
 
 
@@ -832,7 +970,7 @@ def create_session(config: Config) -> tuple[requests.Session, str] | None:
     session = requests.Session()
     session.headers.update({"User-Agent": "Mozilla/5.0 EKZ-HA-Collector/3.0"})
 
-    if not ekz_login(session, config.ekz_username, config.ekz_password):
+    if not ekz_login(session, config.ekz_username, config.ekz_password, make_totp(config.ekz_totp_secret)):
         return None
 
     installation_id = config.ekz_installation_id
@@ -870,8 +1008,10 @@ def run_daily_fetch(session: requests.Session, installation_id: str, config: Con
     return summary
 
 
-def run_once(config: Config, cache: HistoryCache) -> bool:
-    result = create_session(config)
+def run_once(config: Config, cache: HistoryCache,
+             existing: tuple[requests.Session, str] | None = None) -> bool:
+    """Run one fetch + publish cycle. Reuses ``existing`` (session, installation_id) if given."""
+    result = existing or create_session(config)
     if result is None:
         return False
     session, installation_id = result
@@ -924,6 +1064,17 @@ def run_backfill_mode(config: Config, cache: HistoryCache) -> bool:
     return True
 
 
+def run_login_test(config: Config) -> bool:
+    """Log in and resolve the installation ID — nothing is fetched or published."""
+    result = create_session(config)
+    if result is None:
+        logger.error("Login test FAILED — see the message above")
+        return False
+    logger.info("Login test OK — 2FA: %s, installation ID: %s",
+                "TOTP" if config.ekz_totp_secret else "not configured", result[1])
+    return True
+
+
 def main() -> None:
     log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
     logging.basicConfig(
@@ -938,8 +1089,12 @@ def main() -> None:
         logger.error("Config error: %s", e)
         sys.exit(1)
 
+    logger.info("EKZ Energy Collector v5.2 (mode=%s)", config.mode)
+
+    if config.mode == "login-test":
+        sys.exit(0 if run_login_test(config) else 1)
+
     cache = HistoryCache(config.data_dir)
-    logger.info("EKZ Energy Collector v5.0 (mode=%s)", config.mode)
 
     if config.mode == "backfill":
         success = run_backfill_mode(config, cache)
@@ -950,12 +1105,14 @@ def main() -> None:
         sys.exit(0 if success else 1)
 
     # --- Daemon mode ---
-    # Run backfill on first start if cache is empty
+    # Run backfill on first start if cache is empty. The session is handed on
+    # to the first fetch cycle so we only log in once.
+    startup_session: tuple[requests.Session, str] | None = None
     if not cache.data:
         logger.info("Cache empty — running initial backfill...")
-        result = create_session(config)
-        if result:
-            session, installation_id = result
+        startup_session = create_session(config)
+        if startup_session:
+            session, installation_id = startup_session
             run_backfill(session, installation_id, config, cache)
 
     logger.info("Daemon mode — fetching every %.1fh", config.schedule_hours)
@@ -972,9 +1129,10 @@ def main() -> None:
 
     while not shutdown:
         try:
-            run_once(config, cache)
+            run_once(config, cache, startup_session)
         except Exception:
             logger.exception("Error during fetch cycle")
+        startup_session = None
 
         sleep_sec = config.schedule_hours * 3600
         next_run = datetime.now() + timedelta(seconds=sleep_sec)

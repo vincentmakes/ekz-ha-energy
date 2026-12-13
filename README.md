@@ -18,6 +18,7 @@ Note there's a 4-8h delay when fetching the data as EKZ doesn't provide live dat
 ## Features
 
 - **Auto-discovers** your installation ID from myEKZ
+- **Works with 2FA** — logs in unattended with your authenticator (TOTP) secret
 - **Daily 15-minute intervals** with HT/NT split
 - **Historical backfill** — fetches months of daily data from the EKZ API
 - **Cached history** — completed months are never re-fetched
@@ -56,6 +57,53 @@ from `BACKFILL_FROM` (default: 2025-01-01). This takes ~30 seconds per month
 | `daemon` | Default | Runs continuously, fetches every `SCHEDULE_HOURS`. Auto-backfills on first start. |
 | `oneshot` | `MODE=oneshot docker compose run --rm ekz-collector` | Fetch once and exit. |
 | `backfill` | `MODE=backfill docker compose run --rm ekz-collector` | Fetch all history and exit. Use to force a full re-fetch. |
+| `login-test` | `docker compose run --rm -e MODE=login-test ekz-collector` | Only log in to myEKZ and exit. Nothing is fetched or published. |
+
+## Two-Factor Authentication (TOTP)
+
+The collector can log in to a myEKZ account that has 2FA enabled, without you
+ever typing a code. You give it the **secret** behind the authenticator QR code
+(`EKZ_TOTP_SECRET`), and it generates the 6-digit code itself at every login.
+If `EKZ_TOTP_SECRET` is empty, nothing changes for accounts without 2FA.
+
+### Setup
+
+1. **Update the container first** (`docker compose build && docker compose up -d`).
+   It keeps working exactly as before while 2FA is still off.
+2. In your myEKZ security settings, add an **authenticator app**. On the page
+   with the QR code:
+   - scan the QR code with your phone as usual, **and**
+   - click **"can't scan QR code"** and copy the secret it reveals
+     (looks like `AAAA BBBB CCCC DDDD ...`).
+
+   Then confirm with the code from your phone. Phone and collector now share
+   this one authenticator.
+3. Put the secret in `.env` (spaces between the groups are fine):
+   ```
+   EKZ_TOTP_SECRET=AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH
+   ```
+4. Restart and verify:
+   ```bash
+   docker compose up -d
+   docker compose run --rm -e MODE=login-test ekz-collector
+   ```
+   Expected: `Login successful (2FA code accepted)` and `Login test OK`.
+
+### Good to know
+
+- **Only authenticator-app 2FA can be automated.** If myEKZ asks for an SMS
+  code instead, the collector stops with a clear message — switch the second
+  factor to an authenticator app.
+- **The clock must be right.** Codes are time-based, so keep NTP enabled on the
+  Docker host. A rejected code is retried once with the next code; after that
+  the collector gives up until the next cycle (to avoid locking the account).
+- **Register one authenticator, not two.** If several are registered, myEKZ
+  checks the code against the default one.
+- **Security trade-off:** the secret sits in `.env` next to your password, so
+  anyone who can read that file has both factors. 2FA still protects you
+  against a leaked, guessed, or phished password. Keep the file private
+  (`chmod 600 .env`).
+- The secret and the generated codes are never written to the log.
 
 ## Rate Limiting
 
@@ -73,6 +121,7 @@ In daemon mode, each cycle makes 2 API calls (15-min detail + current month dail
 | `ha-dashboard.yaml` | HA dashboard (English) |
 | `ha-dashboard-de.yaml` | HA dashboard (Deutsch) |
 | `data/history.json` | Cached monthly data (auto-created, persisted via volume) |
+| `tests/test_login.py` | Login tests against a mock myEKZ (`pytest tests/`) |
 | `claude.md` | Full project documentation |
 
 ## Home Assistant Setup
