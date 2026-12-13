@@ -88,6 +88,9 @@ If `EKZ_TOTP_SECRET` is empty, nothing changes for accounts without 2FA.
    docker compose run --rm -e MODE=login-test ekz-collector
    ```
    Expected: `Login successful (2FA code accepted)` and `Login test OK`.
+   A one-off `rejected the 2FA code ... retrying once` warning is normal here:
+   the freshly started daemon and the test may log in within the same 30 seconds,
+   and myEKZ accepts each code only once.
 
 ### Good to know
 
