@@ -4,7 +4,7 @@
 
 Docker-based service that scrapes electricity consumption from the **myEKZ** portal and publishes to **Home Assistant** via MQTT. Features historical backfill, 15-minute interval data, and YTD/MTD tracking.
 
-**Status:** Production on Unraid. v5.0.
+**Status:** Production on Unraid. v5.2.
 
 ## Architecture
 
@@ -29,7 +29,8 @@ myEKZ Portal (my.ekz.ch)
 | File | Purpose |
 |------|---------|
 | `app/ekz_collector.py` | Main script — login, fetch, parse, cache, MQTT |
-| `app/requirements.txt` | requests, beautifulsoup4, paho-mqtt |
+| `app/requirements.txt` | requests, beautifulsoup4, paho-mqtt, websocket-client, pyotp |
+| `tests/test_login.py` | Login-flow tests against a local mock of the myEKZ/Keycloak pages |
 | `Dockerfile` | python:3.12-slim |
 | `docker-compose.yml` | Daemon mode, `./data:/data` volume |
 | `.env.example` | All configuration options |
@@ -41,8 +42,29 @@ myEKZ Portal (my.ekz.ch)
 
 ### Authentication
 - **URL:** `https://my.ekz.ch/login` → Keycloak at `login.ekz.ch`
-- **2FA:** Not supported — must be disabled
-- **Session:** Cookie-based via `requests.Session`
+- **2FA:** TOTP (authenticator app) supported via `EKZ_TOTP_SECRET`; SMS codes cannot be automated
+- **Session:** Cookie-based via `requests.Session`, one login per fetch cycle
+
+**Login flow (`ekz_login`)** — after the password POST, Keycloak may show further
+pages before redirecting to the portal; they are handled one at a time:
+
+| Page | Detected by | Action |
+|------|-------------|--------|
+| Portal | host of final URL == `my.ekz.ch` | success |
+| TOTP code | form `kc-otp-login-form` | POST `otp=<code>` (pyotp) |
+| SMS code | form `kc-sms-code-login-form` | fail with explanation |
+| Mobile-number prompt | `ensu_mobile_number_config` in URL | POST `cancel` to skip |
+| Anything else | — | fail, log feedback text + form ids |
+
+- myEKZ accepts a TOTP code only once per 30 s window. `next_totp_code()` remembers
+  the last time-step used and waits for the next one instead of reusing a code.
+- A rejected code is retried once (next window), then the login fails — no
+  further attempts until the next cycle, to stay clear of account lockouts.
+- On first daemon start the backfill session is handed to the first fetch
+  cycle, so there is a single login.
+- The secret and generated codes are never logged.
+- Page/form ids are taken from [ekzexport](https://github.com/mensi/ekzexport),
+  which the [wesjdj HA integration](https://github.com/wesjdj/ekz-homeassistant-smart-meter) uses.
 
 ### Endpoints
 
@@ -150,6 +172,7 @@ See `.env.example`. Key options:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `EKZ_TOTP_SECRET` | — | Base32 authenticator secret (or `otpauth://` URI) for accounts with 2FA |
 | `BACKFILL_FROM` | `2025-01-01` | Start date for history fetch |
 | `API_DELAY_SECONDS` | `2` | Rate limit between API calls |
 | `SCHEDULE_HOURS` | `4` | Fetch interval in daemon mode |
@@ -164,6 +187,16 @@ See `.env.example`. Key options:
 | `daemon` | Continuous. Auto-backfills if cache empty. Fetches every SCHEDULE_HOURS. |
 | `oneshot` | Single fetch + publish, then exit. |
 | `backfill` | Fetch all months from BACKFILL_FROM, publish history, exit. |
+| `login-test` | Log in (incl. 2FA) and resolve the installation ID, then exit. No fetch, no MQTT. |
+
+## Tests
+
+```bash
+pip install -r app/requirements.txt pytest
+pytest tests/
+```
+`tests/test_login.py` runs the login flow against two local HTTP servers that
+imitate the myEKZ portal and its Keycloak login pages. Not part of the Docker image.
 
 ## Dashboard
 
@@ -178,6 +211,14 @@ Single-view dashboard (EN + DE) with sections in this order:
 7. **Avg Daily** — kWh/day trend by month
 
 ## Changelog
+
+### v5.2 (2026-12-13)
+- **2FA support**: unattended login with a TOTP authenticator secret (`EKZ_TOTP_SECRET`)
+- **`login-test` mode**: verify credentials + 2FA without fetching or publishing
+- **Login robustness**: skips the myEKZ mobile-number prompt, clearer failure messages,
+  success detected by host instead of URL substring
+- **Single login on first start**: backfill and first fetch share one session
+- **Tests**: login flow covered by `tests/test_login.py`
 
 ### v5.1 (2026-03-23)
 - **Hourly Energy Dashboard**: External statistics via HA WebSocket (`ekz_energy:meter_ht/nt`) with hourly resolution
