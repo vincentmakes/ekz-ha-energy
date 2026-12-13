@@ -1,5 +1,5 @@
 """
-EKZ Energy Data Collector for Home Assistant — v5.2
+EKZ Energy Data Collector for Home Assistant — v5.3
 
 Modes:
   - daemon:     Run continuously, fetch daily 15-min data + refresh monthly history
@@ -32,6 +32,8 @@ from bs4 import BeautifulSoup
 
 logger = logging.getLogger("ekz_collector")
 LOCAL_TZ = ZoneInfo("Europe/Zurich")
+# Days after month end before a cached month is considered final
+MONTH_SETTLE_DAYS = 3
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -199,8 +201,57 @@ class HistoryCache:
         # Current month is never "complete" — always re-fetch
         if year == now.year and month == now.month:
             return False
-        # Previous month: consider complete if we have data
-        return bool(self.data[key].get("days"))
+        m = self.data[key]
+        if not m.get("days"):
+            return False
+        # EKZ publishes daily values with a delay of a day or two, so a month
+        # fetched right after it ended has its last days missing or zero.
+        # Only treat it as final once it was fetched a few days after month end.
+        last_day = calendar.monthrange(year, month)[1]
+        settled = datetime(year, month, last_day) + timedelta(days=1 + MONTH_SETTLE_DAYS)
+        try:
+            fetched_at = datetime.fromisoformat(m.get("fetched_at", ""))
+        except ValueError:
+            return False
+        return fetched_at >= settled
+
+    def patch_days_from_intervals(self, intervals: list["IntervalReading"]) -> int:
+        """Fill days that the daily (TAG_METER) series reports as zero/missing
+        with totals computed from complete days of 15-min data.
+
+        Returns the number of days patched. Days later published by EKZ in the
+        daily series overwrite these values on the next month refresh.
+        """
+        today = datetime.now().date()
+        by_day: dict[Any, list[IntervalReading]] = {}
+        for iv in intervals:
+            by_day.setdefault(iv.timestamp.date(), []).append(iv)
+
+        patched = 0
+        for day, ivs in by_day.items():
+            # Only complete past days (last interval of the day present)
+            if day >= today or max(iv.timestamp for iv in ivs).strftime("%H:%M") != "23:45":
+                continue
+            key = f"{day.year:04d}-{day.month:02d}"
+            date_str = day.strftime("%Y-%m-%d")
+            month_days = self.data.get(key, {}).get("days")
+            if month_days is None:
+                continue  # month not in cache; backfill handles it
+            existing = next((d for d in month_days if d["date"] == date_str), None)
+            if existing and existing.get("total_kwh", 0) > 0:
+                continue
+            ht = round(sum(iv.kwh for iv in ivs if iv.is_peak), 2)
+            nt = round(sum(iv.kwh for iv in ivs if not iv.is_peak), 2)
+            record = {"date": date_str, "ht_kwh": ht, "nt_kwh": nt, "total_kwh": round(ht + nt, 2), "source": "15min"}
+            if existing:
+                existing.update(record)
+            else:
+                month_days.append(record)
+                month_days.sort(key=lambda d: d["date"])
+            self.set_month(day.year, day.month, month_days)
+            patched += 1
+            logger.info("Filled %s from 15-min data: %.2f kWh (daily series had no value yet)", date_str, ht + nt)
+        return patched
 
     def get_month(self, year: int, month: int) -> dict[str, Any] | None:
         key = f"{year:04d}-{month:02d}"
@@ -469,12 +520,18 @@ def parse_15min(raw: Any, target_date: datetime, config: Config) -> DailySummary
                     oi.append(IntervalReading(timestamp=iv.timestamp, kwh=iv.kwh, is_peak=False))
 
     intervals = sorted(pi + oi, key=lambda r: r.timestamp)
-    total = pk + ok
     if not intervals:
         return empty
 
+    # The fetch window spans several days (the profile chart shows all of
+    # them), but the daily totals must only cover the target day.
+    target_day = target_date.date()
+    day_ivs = [iv for iv in intervals if iv.timestamp.date() == target_day]
+    pk = sum(iv.kwh for iv in day_ivs if iv.is_peak)
+    ok = sum(iv.kwh for iv in day_ivs if not iv.is_peak)
+
     return DailySummary(
-        date=target_date.strftime("%Y-%m-%d"), total_kwh=round(total, 4), peak_kwh=round(pk, 4), offpeak_kwh=round(ok, 4),
+        date=target_date.strftime("%Y-%m-%d"), total_kwh=round(pk + ok, 4), peak_kwh=round(pk, 4), offpeak_kwh=round(ok, 4),
         intervals=intervals,
     )
 
@@ -613,7 +670,7 @@ DEVICE_INFO = {
     "name": "EKZ Energy Monitor",
     "manufacturer": "EKZ",
     "model": "myEKZ Smart Meter",
-    "sw_version": "4.0.0",
+    "sw_version": "5.3.0",
 }
 
 
@@ -998,14 +1055,23 @@ def run_daily_fetch(session: requests.Session, installation_id: str, config: Con
     logger.info("%s | %.2f kWh (HT:%.2f NT:%.2f)",
                 summary.date, summary.total_kwh, summary.peak_kwh, summary.offpeak_kwh)
 
-    # 2. Refresh current month's daily data (1 extra API call)
+    # 2. Refresh current month's daily data (1 extra API call), plus the
+    #    previous month until it has settled (its last days arrive late).
     now = datetime.now()
-    raw_month = fetch_month_daily(session, installation_id, now.year, now.month, config.api_delay_seconds)
-    if raw_month:
-        records = parse_month_daily(raw_month, now.year, now.month)
-        if records:
-            cache.set_month(now.year, now.month, records)
-            cache.save()
+    prev = now.replace(day=1) - timedelta(days=1)
+    months = [(now.year, now.month)]
+    if not cache.has_complete_month(prev.year, prev.month):
+        months.insert(0, (prev.year, prev.month))
+    for year, month in months:
+        raw_month = fetch_month_daily(session, installation_id, year, month, config.api_delay_seconds)
+        if raw_month:
+            records = parse_month_daily(raw_month, year, month)
+            if records:
+                cache.set_month(year, month, records)
+
+    # 3. Daily series lags behind the 15-min data: fill the gap meanwhile
+    cache.patch_days_from_intervals(summary.intervals)
+    cache.save()
 
     return summary
 
@@ -1091,7 +1157,7 @@ def main() -> None:
         logger.error("Config error: %s", e)
         sys.exit(1)
 
-    logger.info("EKZ Energy Collector v5.2 (mode=%s)", config.mode)
+    logger.info("EKZ Energy Collector v5.3 (mode=%s)", config.mode)
 
     if config.mode == "login-test":
         sys.exit(0 if run_login_test(config) else 1)
