@@ -357,7 +357,7 @@ def test_otpauth_uri_is_accepted():
     assert ekz_collector.make_totp(setting).at(1_800_000_000) == pyotp.TOTP(SECRET).at(1_800_000_000)
 
 
-@pytest.mark.parametrize("raw", ["123456", "not base32!", "JBSWY3DPE", "otpauth://hotp/x?secret=JBSWY3DP&counter=1"])
+@pytest.mark.parametrize("raw", ["123456", "not base32!", "JBSWY3DPE", "AAAABBBBCCCC", "otpauth://hotp/x?secret=JBSWY3DP&counter=1"])
 def test_invalid_secret_is_rejected_without_echoing_it(raw):
     with pytest.raises(ValueError) as excinfo:
         ekz_collector.normalize_totp_secret(raw)

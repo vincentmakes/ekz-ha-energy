@@ -61,9 +61,11 @@ def normalize_totp_secret(raw: str) -> str:
     if not re.fullmatch(r"[A-Z2-7]+", secret):
         raise ValueError("EKZ_TOTP_SECRET is not valid base32 — expected only letters A-Z and digits 2-7")
     try:
-        base64.b32decode(secret + "=" * (-len(secret) % 8))
+        decoded = base64.b32decode(secret + "=" * (-len(secret) % 8))
     except binascii.Error:
         raise ValueError("EKZ_TOTP_SECRET is not valid base32 — it looks incomplete, copy it again") from None
+    if len(decoded) < 10:  # pyotp refuses secrets under 80 bits at login time
+        raise ValueError("EKZ_TOTP_SECRET is too short — it looks incomplete, copy it again")
     return secret
 
 
